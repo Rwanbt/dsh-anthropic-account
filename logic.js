@@ -16,6 +16,10 @@
  *    currently use. `GET /v1/models` with the grant returns each model's id,
  *    display name, context window, output cap and image capability, so the
  *    route follows the account instead of a list frozen at build time. The
+ *    same job keeps the `openai-codex` route in step: its `models` array
+ *    replaces pi-ai's installed catalog wholesale, and the ChatGPT catalog at
+ *    `GET /backend-api/codex/models` is what the Codex client itself reads, so
+ *    a model released upstream appears without hand-editing the profile. The
  *    catalog rules themselves live in `./lib/model-catalog.mjs`.
  *
  * 3. Keep the token fresh and repair the Codex OAuth grant:
@@ -35,6 +39,7 @@
  */
 
 import { execFile } from 'node:child_process'
+import { statSync } from 'node:fs'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -53,6 +58,24 @@ import { perFamilyCount, profileModelsFromListing, sameModels } from './lib/mode
 import { createSignInManager, openableUrl, redactDiagnostic } from './lib/sign-in.mjs'
 import { redactCredentialMaterial } from './lib/status.mjs'
 
+// Cordis caches an imported module by URL, so the Codex catalog rules are
+// re-imported with a revision marker: editing the module and re-applying the
+// plugin then picks the new rules up without restarting the application. The
+// Claude rules stay on the plain URL, which keeps module evaluation free of
+// top-level await.
+const catalogUrl = new URL('./lib/model-catalog.mjs', import.meta.url)
+let catalogRevision = '0'
+try {
+  catalogRevision = String(Math.round(statSync(catalogUrl).mtimeMs))
+} catch {
+  // An unreadable timestamp only costs caching, not correctness.
+}
+let codexCatalogModule
+function loadCodexCatalog() {
+  codexCatalogModule ??= import(new URL(`./lib/model-catalog.mjs?v=${catalogRevision}`, import.meta.url).href)
+  return codexCatalogModule
+}
+
 const execFileAsync = promisify(execFile)
 
 /** The pi-ai settings namespace holding provider profiles. */
@@ -63,6 +86,12 @@ const CLAUDE_TOKEN_URL = 'https://platform.claude.com/v1/oauth/token'
 const CLAUDE_REFRESH_URL = 'https://claude.ai/v1/oauth/token'
 const CLAUDE_API_BASE = 'https://api.anthropic.com'
 const CLAUDE_MODELS_URL = `${CLAUDE_API_BASE}/v1/models`
+/** The ChatGPT subscription route, its credential record, and the catalog it reads. */
+const CODEX_PROVIDER_ID = 'openai-codex'
+const CODEX_CREDENTIAL_KEY = 'llm-pi-ai/openai-codex'
+const CODEX_MODELS_URL = 'https://chatgpt.com/backend-api/codex/models'
+/** Newest catalog generation this build knows; unioned with the installed app's version. */
+const CODEX_CLIENT_VERSION_FALLBACK = '26.1106.51428'
 /** Version and identity headers the subscription endpoints expect. */
 const ANTHROPIC_VERSION = '2023-06-01'
 const CLAUDE_CLI_USER_AGENT = 'claude-cli/2.1.280 (external, sdk-cli)'
@@ -117,6 +146,7 @@ export function apply(ctx, config = {}) {
   const repairCodex = config.repairCodex !== false
   const refreshClaudeCode = config.refreshClaudeCodeToken !== false
   const syncModels = config.syncModels !== false
+  const syncCodexModels = config.syncCodexModels !== false
   const modelSyncMs = hoursToMs(config.modelSyncHours, MODEL_SYNC_MS / 3_600_000)
   const modelsPerFamily = perFamilyCount(config.modelsPerFamily)
 
@@ -124,6 +154,7 @@ export function apply(ctx, config = {}) {
     let stopped = false
     let lastMirrored = undefined
     let lastSyncAt = 0
+    let lastCodexSyncAt = 0
     /** Latest observation, published for surfaces and diagnostics. */
     const status = {
       version: 1,
@@ -132,6 +163,7 @@ export function apply(ctx, config = {}) {
       claude: { ok: false, store: undefined, source: undefined, expiresAt: undefined, refreshed: false, error: undefined },
       codex: { ok: false, imported: false, error: undefined },
       models: { ok: false, count: 0, ids: [], syncedAt: undefined, changed: false, error: undefined },
+      codexModels: { ok: false, count: 0, ids: [], syncedAt: undefined, changed: false, difference: undefined, error: undefined },
       signIn: { routes: false, subprocess: false },
     }
 
@@ -209,6 +241,56 @@ export function apply(ctx, config = {}) {
     }
 
     /**
+     * Keep the `openai-codex` route's model list equal to the catalog the
+     * ChatGPT account reports. The route's `models` array replaces pi-ai's
+     * installed catalog, so without this the picker stops showing whatever
+     * upstream released after the profile was last edited.
+     */
+    const refreshCodexModels = async ({ force = false } = {}) => {
+      if (syncCodexModels !== true) return
+      if (force !== true && Date.now() - lastCodexSyncAt < modelSyncMs) return
+      const existing = findProfile(host, CODEX_PROVIDER_ID)
+      // A profile without the Codex route has nothing to keep in step.
+      if (existing === undefined) return
+      try {
+        const { CODEX_MAX_TOKENS } = await loadCodexCatalog()
+        const codexMaxTokens = Number.isInteger(config.codexMaxTokens) && config.codexMaxTokens > 0 ? config.codexMaxTokens : CODEX_MAX_TOKENS
+        const current = Array.isArray(existing.models) ? existing.models : []
+        const discovered = await discoverCodexModels(host, {
+          keepIds: new Set(current.map((model) => model?.id).filter((id) => typeof id === 'string')),
+          maxTokens: codexMaxTokens,
+        })
+        lastCodexSyncAt = Date.now()
+        status.codexModels = {
+          ok: true,
+          count: discovered.length,
+          ids: discovered.map((model) => model.id),
+          syncedAt: new Date(lastCodexSyncAt).toISOString(),
+          changed: false,
+          difference: describeModelDifference(current, discovered),
+          error: undefined,
+        }
+        if (status.codexModels.difference !== undefined) {
+          const error = await writeProfile(
+            host,
+            [{ op: 'set', path: ['providers', CODEX_PROVIDER_ID, 'models'], value: discovered }],
+            CODEX_PROVIDER_ID,
+            { ...existing, models: discovered },
+          )
+          status.codexModels.changed = error === undefined
+          status.codexModels.error = error
+          if (error === undefined) log('info', `Codex model list updated with ${discovered.length} models`)
+          else log('warn', `Codex model list not written: ${error}`)
+        }
+        publish()
+      } catch (error) {
+        status.codexModels = { ...status.codexModels, ok: false, error: messageOf(error) }
+        log('warn', `Codex model discovery failed: ${messageOf(error)}`)
+        publish()
+      }
+    }
+
+    /**
      * One in-app sign-in attempt per account, rendered by the settings page.
      * The CLIs own the OAuth exchange; this only reads the URL/code they print
      * and turns a successful exit into the same mirror/import the bootstrap
@@ -223,6 +305,7 @@ export function apply(ctx, config = {}) {
       onCodexConnected: async () => {
         const repaired = await repairCodexGrant(host, { force: true })
         if (repaired.ok !== true) throw new Error(repaired.reason ?? 'import du jeton Codex impossible')
+        await refreshCodexModels({ force: true })
       },
     })
     host.effect(() => () => signIn.dispose(), 'anthropic-account: sign-in flows')
@@ -377,6 +460,9 @@ export function apply(ctx, config = {}) {
       }
       publish()
 
+      // After the grant repair, so the catalog request already has its token.
+      await refreshCodexModels({ force: true })
+
       if (provision) {
         // First pass: keep the route addressable even if discovery is still to come.
         for (let attempt = 1; attempt <= PROVISION_ATTEMPTS && stopped !== true; attempt++) {
@@ -412,6 +498,7 @@ export function apply(ctx, config = {}) {
     const modelTimer = setInterval(() => {
       if (stopped) return
       void refreshModels()
+      void refreshCodexModels()
     }, modelSyncMs)
     if (typeof modelTimer?.unref === 'function') modelTimer.unref()
 
@@ -498,6 +585,123 @@ async function readAccessToken(ctx) {
   }
   const store = await readClaudeStore()
   return isSubscriptionToken(store?.oauth?.accessToken) ? store.oauth.accessToken : undefined
+}
+
+/* ── Codex model discovery ────────────────────────────────────────────────── */
+
+/**
+ * Read the models the ChatGPT subscription can use.
+ *
+ * The catalog gates its answer by client version, so the request names the
+ * installed desktop app's version and the newest generation this build knows,
+ * and the answers are unioned: a stale `config.toml` then cannot narrow a
+ * catalog the build already covers.
+ * @param {object} ctx injected Host context carrying `credentials`.
+ * @param {{keepIds?: Iterable<string>, maxTokens?: number}} [options] ids already served, and the output cap to write.
+ * @returns {Promise<Array<object>>} model profiles in catalog order.
+ */
+async function discoverCodexModels(ctx, options = {}) {
+  const token = await readCodexAccessToken(ctx)
+  if (token === undefined) throw new Error('no ChatGPT subscription access token')
+
+  const { profileModelsFromCodexCatalog } = await loadCodexCatalog()
+  const rows = []
+  const problems = []
+  for (const version of await codexClientVersions()) {
+    try {
+      rows.push(...await fetchCodexCatalog(version, token))
+    } catch (error) {
+      problems.push(`${version}: ${messageOf(error)}`)
+    }
+  }
+
+  const models = profileModelsFromCodexCatalog(rows, {
+    keepIds: options?.keepIds,
+    maxTokens: options?.maxTokens,
+  })
+  if (models.length === 0) {
+    throw new Error(`the Codex catalog returned no usable model${problems.length === 0 ? '' : ` (${problems.join('; ')})`}`)
+  }
+  return models
+}
+
+/** One catalog request for one client version. */
+async function fetchCodexCatalog(version, token) {
+  const url = new URL(CODEX_MODELS_URL)
+  url.searchParams.set('client_version', version)
+  const response = await fetch(url, {
+    headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+  })
+  if (!response.ok) throw new Error(`GET /backend-api/codex/models answered ${response.status}`)
+  const body = await response.json()
+  return Array.isArray(body?.models) ? body.models : []
+}
+
+/** Candidate catalog generations: the installed app's, then the known one. */
+async function codexClientVersions() {
+  const { parseCodexAppVersion } = await loadCodexCatalog()
+  const versions = []
+  try {
+    const text = await readFile(join(homedir(), '.codex', 'config.toml'), 'utf8')
+    const detected = parseCodexAppVersion(text)
+    if (detected !== undefined) versions.push(detected)
+  } catch {
+    // An absent config.toml only loses the detected version.
+  }
+  if (!versions.includes(CODEX_CLIENT_VERSION_FALLBACK)) versions.push(CODEX_CLIENT_VERSION_FALLBACK)
+  return versions
+}
+
+/** The stored ChatGPT grant, falling back to the Codex CLI credential store. */
+async function readCodexAccessToken(ctx) {
+  try {
+    const record = await readRecord(ctx.get('credentials'), CODEX_CREDENTIAL_KEY)
+    const access = record?.kind === 'grant' ? record.payload?.access : undefined
+    if (typeof access === 'string' && access.length > 0) return access
+  } catch {
+    // fall through to the CLI store
+  }
+  try {
+    const document = JSON.parse(await readFile(join(homedir(), '.codex', 'auth.json'), 'utf8'))
+    return buildCodexGrant(document, Date.now())?.payload?.access
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The first field where the served rows and the catalog rows disagree, or
+ * undefined when they match.
+ *
+ * Only the fields this plugin writes are compared, so anything the settings
+ * plane adds to a stored row cannot make every sync look like a change — which
+ * would rewrite the profile and restart the route on each interval.
+ * @param {ReadonlyArray<object>} current rows the profile serves.
+ * @param {ReadonlyArray<object>} wanted rows the catalog describes.
+ * @returns {string | undefined} a short description of the disagreement.
+ */
+function describeModelDifference(current, wanted) {
+  if (!Array.isArray(current) || current.length !== wanted.length) {
+    return `length ${Array.isArray(current) ? current.length : 'none'} != ${wanted.length}`
+  }
+  for (let index = 0; index < wanted.length; index++) {
+    const left = current[index] ?? {}
+    const right = wanted[index] ?? {}
+    for (const field of ['id', 'name']) {
+      if (left[field] !== right[field]) return `${index}.${field}: ${JSON.stringify(left[field])} != ${JSON.stringify(right[field])}`
+    }
+    for (const field of ['contextWindow', 'maxTokens']) {
+      if (Number(left[field]) !== Number(right[field])) return `${index}.${field}: ${left[field]} != ${right[field]}`
+    }
+    if (JSON.stringify(left.input ?? []) !== JSON.stringify(right.input ?? [])) {
+      return `${index}.input: ${JSON.stringify(left.input)} != ${JSON.stringify(right.input)}`
+    }
+    if (JSON.stringify(left.reasoningEfforts ?? null) !== JSON.stringify(right.reasoningEfforts ?? null)) {
+      return `${index}.reasoningEfforts: ${JSON.stringify(left.reasoningEfforts)} != ${JSON.stringify(right.reasoningEfforts)}`
+    }
+  }
+  return undefined
 }
 
 /* ── provider profile ─────────────────────────────────────────────────────── */

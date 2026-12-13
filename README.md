@@ -22,6 +22,10 @@ token through its credential plane, and the bundled pi-ai adapter does the rest.
 - **A model list that follows your account**: read from `GET /v1/models` at start and every
   6 hours, reduced to the **latest generation of each family** (Opus, Sonnet, Haiku, Fable), with
   the real context window, output cap and image support reported by the endpoint.
+- **A Codex model list that follows the ChatGPT catalog**: the `openai-codex` route's `models`
+  array is rewritten from `GET /backend-api/codex/models` at start and every 6 hours, so a model
+  released upstream — `gpt-6.3-astra`, for one — appears in the picker without hand-editing the
+  profile. That array replaces pi-ai's installed catalog wholesale, so nothing else refreshes it.
 - **A working Effort setting** on every model: the endpoint's advertised reasoning levels become
   the model's `reasoningEfforts`, so the composer offers Low / Medium / High / Xhigh / Max (plus
   Off only where the endpoint says the model accepts disabled thinking) instead of hiding the
@@ -69,7 +73,16 @@ token through its credential plane, and the bundled pi-ai adapter does the rest.
    `llm.stream()` call that selects no effort, so advertising `off` broke `/compact` and every
    automatic condensation on those models. Leaving `off` undeclared makes the request omit
    `thinking` entirely, which the endpoint accepts (the model default applies).
-5. **Codex.** The Codex grant is imported once; pi-ai refreshes it from then on.
+5. **Codex.** The Codex grant is imported once; pi-ai refreshes it from then on. The same grant
+   reads the ChatGPT model catalog (`GET /backend-api/codex/models`), which is gated by
+   `client_version`: the sync asks with the installed app's version from `~/.codex/config.toml`
+   plus the newest generation this build knows, and unions the answers so a stale config cannot
+   narrow the list. Each entry the catalog offers publicly becomes a model row — id, display name
+   (written `GPT-6.3 Astra`), context window, text/image input, and the reasoning levels the
+   harness actually offers (`ultra` and `persistent` have no selector and are dropped).
+   `gpt-reserve` and `codex-auto-review` are never offered, and a hidden model the profile already
+   serves is kept instead of dropped. The write goes through the settings plane, so the picker
+   updates without a restart.
 6. **In-app connection.** The settings panel starts `claude auth login` or
    `codex login --device-auth` through the Harness subprocess service, reads the URL (and the
    Codex one-time code) from the CLI output, and writes the authorization code you paste back to
@@ -146,6 +159,8 @@ own opener (`start`/`explorer`, `open`, or `xdg-open`).
     repairCodex: true                  # import the Codex grant when needed
     refreshClaudeCodeToken: true       # refresh and write back the Claude Code store
     syncModels: true                   # follow the account's model listing
+    syncCodexModels: true              # follow the ChatGPT catalog for openai-codex
+    codexMaxTokens: 128000             # output cap written on Codex rows
     modelSyncHours: 6                  # how often to re-read it
     modelsPerFamily: 1                 # generations kept per family; 0 = every model
 ```
@@ -166,6 +181,13 @@ The last run is published to `~/.dsh/anthropic-account-status.json`:
     "count": 4,
     "ids": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1"],
     "syncedAt": "2026-11-09T01:58:12.031Z",
+    "changed": true
+  },
+  "codexModels": {
+    "ok": true,
+    "count": 11,
+    "ids": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"],
+    "syncedAt": "2026-12-13T03:10:24.000Z",
     "changed": true
   }
 }

@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   compareGenerations,
+  parseCodexAppVersion,
   parseModelId,
   perFamilyCount,
+  profileModelsFromCodexCatalog,
   profileModelsFromListing,
   reasoningFieldsFromCapabilities,
   sameModels,
@@ -280,4 +282,90 @@ test('sameModels detects a reasoning-capability change', () => {
   const budget = profileModelsFromListing([row('claude-opus-5-5', { effort: ['low', 'high'], budget: true })], 1)
   assert.equal(sameModels(adaptive, adaptive), true)
   assert.equal(sameModels(adaptive, budget), false)
+})
+
+/* ── Codex (ChatGPT subscription) catalog ─────────────────────────────────── */
+
+/** One `/backend-api/codex/models` row, with the defaults a current model carries. */
+function codexRow(slug, {
+  name = slug,
+  context = 272_000,
+  modalities = ['text', 'image'],
+  efforts = ['low', 'medium', 'high', 'xhigh', 'max'],
+  visibility = 'list',
+  api = true,
+} = {}) {
+  return {
+    slug,
+    display_name: name,
+    context_window: context,
+    input_modalities: modalities,
+    supported_reasoning_levels: efforts.map((effort) => ({ effort, description: effort })),
+    visibility,
+    supported_in_api: api,
+  }
+}
+
+test('maps the Codex catalog to profile models', () => {
+  const models = profileModelsFromCodexCatalog([
+    codexRow('gpt-6.3-astra', {
+      name: 'GPT-6.3-Astra',
+      modalities: ['text', 'image', 'audio'],
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+    }),
+    codexRow('gpt-6.2-sol', { name: 'GPT-6.2-Sol', context: 500_000 }),
+  ])
+
+  assert.deepEqual(models.map((model) => model.id), ['gpt-6.3-astra', 'gpt-6.2-sol'])
+  assert.equal(models[0].name, 'GPT-6.3 Astra')
+  assert.equal(models[0].contextWindow, 272_000)
+  assert.equal(models[0].maxTokens, 128_000)
+  // The harness accepts text and images; the catalog's audio modality is dropped.
+  assert.deepEqual(models[0].input, ['text', 'image'])
+  // `ultra` and `persistent` have no harness selector and are not remapped.
+  assert.deepEqual(models[0].reasoningEfforts, {
+    off: null,
+    minimal: 'low',
+    low: 'low',
+    medium: 'medium',
+    high: 'high',
+    xhigh: 'xhigh',
+    max: 'max',
+  })
+  assert.equal(models[1].contextWindow, 500_000)
+})
+
+test('never offers a Codex internal route', () => {
+  const models = profileModelsFromCodexCatalog([
+    codexRow('gpt-6.2-astra'),
+    codexRow('gpt-reserve'),
+    codexRow('codex-auto-review'),
+  ])
+  assert.deepEqual(models.map((model) => model.id), ['gpt-6.2-astra'])
+})
+
+test('keeps a hidden Codex model only when the profile already serves it', () => {
+  const catalog = [codexRow('gpt-6.2-astra'), codexRow('gpt-5.6-sol', { visibility: 'hide' })]
+  assert.deepEqual(profileModelsFromCodexCatalog(catalog).map((model) => model.id), ['gpt-6.2-astra'])
+  assert.deepEqual(
+    profileModelsFromCodexCatalog(catalog, { keepIds: ['gpt-5.6-sol'] }).map((model) => model.id),
+    ['gpt-6.2-astra', 'gpt-5.6-sol'],
+  )
+})
+
+test('a Codex model without reasoning levels carries no thinking map', () => {
+  const [model] = profileModelsFromCodexCatalog([codexRow('gpt-6-luna', { efforts: [] })])
+  assert.equal('reasoningEfforts' in model, false)
+  assert.deepEqual(model.input, ['text', 'image'])
+})
+
+test('parses the Codex app version out of its config.toml', () => {
+  const toml = [
+    '[mcp_servers.node_repl.env]',
+    'NODE_REPL_NATIVE_PIPE_CONNECT_TIMEOUT_MS = "1000"',
+    'BROWSER_USE_CODEX_APP_VERSION = "26.1106.51428"',
+  ].join('\n')
+  assert.equal(parseCodexAppVersion(toml), '26.1106.51428')
+  assert.equal(parseCodexAppVersion('[desktop]\nconversationDetailMode = "STEPS_COMMANDS"\n'), undefined)
+  assert.equal(parseCodexAppVersion(undefined), undefined)
 })

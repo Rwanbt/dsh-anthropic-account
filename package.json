@@ -1,9 +1,9 @@
 {
   "name": "dsh-anthropic-account",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "private": false,
   "type": "module",
-  "description": "DeepSeek Harness plugin: adds an \"Anthropic-account\" model provider powered by a Claude Pro/Max subscription, and repairs the Codex OAuth connection from the local CLI credentials.",
+  "description": "DeepSeek Harness plugin: adds an \"Anthropic-account\" model provider powered by a Claude Pro/Max subscription, keeps both subscription routes' model lists in step with their catalogs, and repairs the Codex OAuth connection from the local CLI credentials.",
   "license": "MIT",
   "author": "Rwanbt",
   "keywords": [

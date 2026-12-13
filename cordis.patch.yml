@@ -1,9 +1,10 @@
 # Bundle patch for dsh-anthropic-account.
 #
 # One Host row does all the work: it provisions the `anthropic-account` route in
-# the `llm-pi-ai` settings section, keeps the route's model list equal to what
-# the subscription currently serves (latest generation of each family), keeps
-# the OAuth access token of the Claude subscription fresh in the
+# the `llm-pi-ai` settings section, keeps both subscription routes' model lists
+# equal to what the accounts currently serve (the latest generation of each
+# Claude family, and whatever the ChatGPT catalog offers for `openai-codex`),
+# keeps the OAuth access token of the Claude subscription fresh in the
 # `ANTHROPIC_ACCOUNT_OAUTH` credential reference, and restores the Codex OAuth
 # grant from the local Codex CLI credentials.
 - insert:
@@ -15,5 +16,6 @@
         provisionProvider: true
         repairCodex: true
         syncModels: true
+        syncCodexModels: true
         modelSyncHours: 6
         modelsPerFamily: 1
